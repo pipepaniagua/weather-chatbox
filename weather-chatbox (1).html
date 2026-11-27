@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Historical Weather Chat</title>
+<style>
+  :root { --bg:#f4f6f8; --card:#fff; --me:#2563eb; --bot:#e8ecf1; --text:#1f2933; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text);
+         display:flex; justify-content:center; height:100vh; }
+  #app { width:100%; max-width:680px; display:flex; flex-direction:column; background:var(--card);
+         box-shadow:0 0 20px rgba(0,0,0,.08); }
+  header { padding:14px 18px; font-weight:600; border-bottom:1px solid #e2e6ea; }
+
+  #lookup { display:flex; flex-wrap:wrap; gap:8px; padding:12px; border-bottom:1px solid #e2e6ea; background:#fafbfc; }
+  #lookup label { display:flex; flex-direction:column; font-size:12px; color:#52606d; gap:3px; flex:1 1 140px; }
+  #lookup input { padding:9px 11px; border:1px solid #cbd2d9; border-radius:8px; font-size:14px; outline:none; }
+  #lookup input:focus { border-color:var(--me); }
+  #lookup button { align-self:flex-end; padding:10px 18px; border-radius:8px; }
+
+  #log { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:10px 14px; border-radius:14px; line-height:1.45; white-space:pre-wrap; }
+  .bot { background:var(--bot); align-self:flex-start; border-bottom-left-radius:4px; }
+  .bot.wide { max-width:100%; width:100%; }
+  .me  { background:var(--me); color:#fff; align-self:flex-end; border-bottom-right-radius:4px; }
+  .chart { margin-top:12px; background:#fff; border-radius:10px; padding:8px; white-space:normal; }
+  .chart h4 { margin:2px 0 4px 6px; font-size:13px; color:#52606d; font-weight:600; }
+  .chart svg { width:100%; height:auto; display:block; }
+
+  #chat { display:flex; gap:8px; padding:12px; border-top:1px solid #e2e6ea; }
+  #input { flex:1; padding:11px 14px; border:1px solid #cbd2d9; border-radius:22px; font-size:15px; outline:none; }
+  #input:focus { border-color:var(--me); }
+  button { padding:0 20px; border:0; border-radius:22px; background:var(--me); color:#fff; font-size:15px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>🌦️ Historical Weather Chat</header>
+
+  <form id="lookup">
+    <label>Country (optional)
+      <input id="country" autocomplete="off" placeholder="e.g. France">
+    </label>
+    <label>City
+      <input id="city" autocomplete="off" placeholder="e.g. Paris" required>
+    </label>
+    <label>Date
+      <input id="date" type="date" required>
+    </label>
+    <button id="go">Get weather</button>
+  </form>
+
+  <div id="log"></div>
+
+  <form id="chat">
+    <input id="input" autocomplete="off" placeholder='Or just ask: "Weather in Paris on July 4, 2023"'>
+    <button id="send">Send</button>
+  </form>
+</div>
+
+<script>
+const MONTHS = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+const WMO = {0:"Clear sky",1:"Mainly clear",2:"Partly cloudy",3:"Overcast",45:"Fog",48:"Rime fog",
+  51:"Light drizzle",53:"Drizzle",55:"Heavy drizzle",56:"Freezing drizzle",57:"Heavy freezing drizzle",
+  61:"Light rain",63:"Rain",65:"Heavy rain",66:"Freezing rain",67:"Heavy freezing rain",
+  71:"Light snow",73:"Snow",75:"Heavy snow",77:"Snow grains",80:"Light showers",81:"Showers",
+  82:"Violent showers",85:"Snow showers",86:"Heavy snow showers",95:"Thunderstorm",96:"Thunderstorm with hail",99:"Severe thunderstorm with hail"};
+
+const log = document.getElementById("log");
+const lookupForm = document.getElementById("lookup");
+const chatForm = document.getElementById("chat");
+const input = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const goBtn = document.getElementById("go");
+const countryEl = document.getElementById("country");
+const cityEl = document.getElementById("city");
+const dateEl = document.getElementById("date");
+
+const pad = n => String(n).padStart(2, "0");
+const iso = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
+const toISO = dt => iso(dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
+
+// Only past days are available; cap the date picker at yesterday
+(function () {
+  const y = new Date(); y.setDate(y.getDate() - 1);
+  dateEl.max = toISO(y);
+})();
+
+// Remembers a half-answered chat question (e.g. we have the place but need the date)
+let pending = { location: null, date: null };
+
+function add(text, who, wide) {
+  const d = document.createElement("div");
+  d.className = "msg " + who + (wide ? " wide" : "");
+  d.textContent = text;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+
+function validDate(y, m, d) {
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+// ---------- chat text parsing ----------
+function parseDate(text) {
+  const now = new Date();
+  const thisYear = now.getFullYear();
+  let m;
+
+  if ((m = text.match(/\byesterday\b/i))) {
+    const dt = new Date(now); dt.setDate(dt.getDate() - 1);
+    return { date: toISO(dt), matched: m[0] };
+  }
+  if ((m = text.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/))) {
+    return { date: iso(+m[1], +m[2], +m[3]), matched: m[0], y: +m[1], mo: +m[2], d: +m[3] };
+  }
+  if ((m = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/))) {      // US style M/D/YYYY
+    return { date: iso(+m[3], +m[1], +m[2]), matched: m[0], y: +m[3], mo: +m[1], d: +m[2] };
+  }
+  const monthRe = "(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?";
+  if ((m = text.match(new RegExp(`\\b${monthRe}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b`, "i")))) {
+    return build(MONTHS.indexOf(m[1].toLowerCase()) + 1, +m[2], m[3] ? +m[3] : null, m[0]);
+  }
+  if ((m = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${monthRe}(?:,?\\s+(\\d{4}))?\\b`, "i")))) {
+    return build(MONTHS.indexOf(m[2].toLowerCase()) + 1, +m[1], m[3] ? +m[3] : null, m[0]);
+  }
+  return null;
+
+  function build(mo, d, y, matched) {
+    let year = y ?? thisYear;
+    // No year given and date is still in the future -> assume last year
+    if (!y && new Date(year, mo - 1, d) > now) year--;
+    return { date: iso(year, mo, d), matched, y: year, mo, d };
+  }
+}
+
+function extractLocation(text, dateMatched) {
+  let t = dateMatched ? text.replace(dateMatched, " ") : text;
+  let m = t.match(/\b(?:in|at|for|near)\s+(.+)$/i);
+  t = m ? m[1] : t.replace(/\b(what|was|were|the|weather|like|how|hot|cold|temperature|temp|did|it|rain|snow|tell|me|show|get|give|historical|data|please|on|day|is|a)\b/gi, " ");
+  t = t.replace(/[?!.]+/g, " ").replace(/\s+/g, " ").trim()
+       .replace(/\b(on|in|the|at|for|of)$/i, "").replace(/^(on|in|the|at|for|of)\b/i, "")
+       .replace(/\s+/g, " ").trim();
+  return t || null;
+}
+
+// ---------- API calls ----------
+// city is required; country (name or 2-letter code) and region hint are optional filters
+async function geocode(city, country, region) {
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=20&language=en&format=json`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Geocoding service error");
+  const data = await res.json();
+  let results = data.results || [];
+  if (!results.length) return null;
+
+  if (country) {
+    const c = country.toLowerCase();
+    const filtered = results.filter(r =>
+      (r.country || "").toLowerCase().startsWith(c) ||
+      (r.country_code || "").toLowerCase() === c);
+    if (!filtered.length) return { notInCountry: true };
+    results = filtered;
+  }
+  if (region) {
+    const h = region.toLowerCase();
+    const hit = results.find(r => (r.admin1 || "").toLowerCase().startsWith(h));
+    if (hit) return hit;
+  }
+  return results[0];
+}
+
+async function getWeather(lat, lon, date) {
+  const daily = "weather_code,temperature_2m_max,temperature_2m_min,temperature_2m_mean,precipitation_sum,snowfall_sum,wind_speed_10m_max";
+  const hourly = "temperature_2m,precipitation";
+  const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}` +
+              `&start_date=${date}&end_date=${date}&daily=${daily}&hourly=${hourly}&timezone=auto`;
+  const res = await fetch(url);
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.reason || "Weather service error");
+  return data;
+}
+
+// ---------- formatting ----------
+const f = c => c * 9 / 5 + 32;
+const fmtT = c => c == null ? "n/a" : `${c.toFixed(1)}°C / ${f(c).toFixed(1)}°F`;
+
+function formatReport(place, date, d) {
+  const where = [place.name, place.admin1, place.country].filter(Boolean).join(", ");
+  const pretty = new Date(date + "T12:00:00").toLocaleDateString(undefined,
+    { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+  const w = d.wind_speed_10m_max[0];
+  const wind = w == null ? "n/a" : `${w.toFixed(1)} km/h (${(w * 0.621371).toFixed(1)} mph)`;
+  const p = d.precipitation_sum[0];
+  const precip = p == null ? "n/a" : `${p.toFixed(1)} mm (${(p / 25.4).toFixed(2)} in)`;
+  const snow = d.snowfall_sum[0] ? `\n❄️ Snowfall: ${d.snowfall_sum[0].toFixed(1)} cm` : "";
+  return `📍 ${where}\n📅 ${pretty}\n\n` +
+    `${WMO[d.weather_code[0]] ?? "Unknown conditions"}\n` +
+    `🌡️ High: ${fmtT(d.temperature_2m_max[0])}\n` +
+    `🌡️ Low: ${fmtT(d.temperature_2m_min[0])}\n` +
+    `🌡️ Average: ${fmtT(d.temperature_2m_mean[0])}\n` +
+    `🌧️ Precipitation: ${precip}${snow}\n` +
+    `💨 Max wind: ${wind}`;
+}
+
+// ---------- hourly chart (plain SVG, no libraries) ----------
+function buildChart(h) {
+  const temps = h.temperature_2m, precip = h.precipitation, times = h.time;
+  const valid = temps.filter(v => v != null);
+  if (!valid.length) return null;
+
+  const W = 600, H = 280, ml = 46, mr = 46, mt = 14, mb = 36;
+  const pw = W - ml - mr, ph = H - mt - mb;
+  const n = times.length;
+  const tmin = Math.floor(Math.min(...valid)) - 1;
+  const tmax = Math.ceil(Math.max(...valid)) + 1;
+  const pmax = Math.max(1, ...precip.map(v => v || 0));
+  const x = i => ml + (n > 1 ? i * pw / (n - 1) : 0);
+  const y = v => mt + ph * (1 - (v - tmin) / (tmax - tmin));
+  const hourLabel = i => times[i].slice(11, 16);
+
+  let s = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, sans-serif" font-size="11">`;
+
+  // horizontal grid + both temperature axes (°C left, °F right)
+  const ticks = 5;
+  for (let k = 0; k <= ticks; k++) {
+    const v = tmin + (tmax - tmin) * k / ticks;
+    const yy = y(v);
+    s += `<line x1="${ml}" x2="${W - mr}" y1="${yy}" y2="${yy}" stroke="#e4e7eb"/>`;
+    s += `<text x="${ml - 6}" y="${yy + 4}" text-anchor="end" fill="#d9480f">${v.toFixed(0)}°C</text>`;
+    s += `<text x="${W - mr + 6}" y="${yy + 4}" fill="#52606d">${f(v).toFixed(0)}°F</text>`;
+  }
+
+  // precipitation bars along the bottom (scaled to 35% of plot height)
+  const bw = Math.max(4, pw / n * 0.6);
+  precip.forEach((v, i) => {
+    if (!v) return;
+    const bh = (v / pmax) * ph * 0.35;
+    s += `<rect x="${x(i) - bw / 2}" y="${mt + ph - bh}" width="${bw}" height="${bh}" fill="#3b82f6" opacity="0.45">` +
+         `<title>${hourLabel(i)}: ${v.toFixed(1)} mm</title></rect>`;
+  });
+
+  // x-axis labels every 3 hours
+  for (let i = 0; i < n; i += 3) {
+    s += `<text x="${x(i)}" y="${H - mb + 16}" text-anchor="middle" fill="#52606d">${hourLabel(i)}</text>`;
+  }
+  s += `<text x="${ml + pw / 2}" y="${H - 4}" text-anchor="middle" fill="#7b8794">Local time</text>`;
+
+  // temperature line (breaks over missing values)
+  let path = "", pen = false;
+  temps.forEach((v, i) => {
+    if (v == null) { pen = false; return; }
+    path += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
+    pen = true;
+  });
+  s += `<path d="${path}" fill="none" stroke="#d9480f" stroke-width="2.5" stroke-linejoin="round"/>`;
+  temps.forEach((v, i) => {
+    if (v == null) return;
+    s += `<circle cx="${x(i)}" cy="${y(v)}" r="3.5" fill="#d9480f"><title>${hourLabel(i)}: ${fmtT(v)}</title></circle>`;
+  });
+
+  s += `</svg>`;
+  return s;
+}
+
+function addReport(place, date, data) {
+  const msg = add(formatReport(place, date, data.daily), "bot", true);
+  const svg = data.hourly && buildChart(data.hourly);
+  if (svg) {
+    const box = document.createElement("div");
+    box.className = "chart";
+    box.innerHTML = `<h4>Hour by hour: temperature (line) and precipitation (bars). Hover a point for details.</h4>${svg}`;
+    msg.appendChild(box);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+// ---------- the lookup itself ----------
+async function run(city, country, region, date) {
+  const today = toISO(new Date());
+  if (date >= today) {
+    add("That date isn't in the past. I only have historical data, so please pick an earlier date.", "bot");
+    return false;
+  }
+  const label = [city, country].filter(Boolean).join(", ");
+  const thinking = add(`Looking up ${label} on ${date}…`, "bot");
+  try {
+    const place = await geocode(city, country, region);
+    if (!place) {
+      thinking.textContent = `I couldn't find a place called "${city}". Check the spelling or try a nearby larger city.`;
+      return false;
+    }
+    if (place.notInCountry) {
+      thinking.textContent = `I couldn't find "${city}" in "${country}". Check the country name or leave it blank.`;
+      return false;
+    }
+    const data = await getWeather(place.latitude, place.longitude, date);
+    const d = data.daily;
+    if (!d || !d.time || !d.time.length || d.temperature_2m_max[0] == null) {
+      thinking.textContent = "No data is available for that date yet. Very recent days can take a few days to appear in the archive.";
+      return false;
+    }
+    thinking.remove();
+    addReport(place, date, data);
+    return true;
+  } catch (err) {
+    thinking.textContent = "Sorry, something went wrong: " + err.message;
+    return false;
+  }
+}
+
+// ---------- entry boxes ----------
+lookupForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  const city = cityEl.value.trim(), country = countryEl.value.trim(), date = dateEl.value;
+  if (!city || !date) return;
+  add(`${[city, country].filter(Boolean).join(", ")} on ${date}`, "me");
+  goBtn.disabled = true;
+  await run(city, country, null, date);
+  goBtn.disabled = false;
+});
+
+// ---------- chat box ----------
+async function handle(text) {
+  const dp = parseDate(text);
+  if (dp) {
+    if (dp.y && !validDate(dp.y, dp.mo, dp.d)) {
+      return add("That doesn't look like a real calendar date. Could you check it?", "bot");
+    }
+    pending.date = dp.date;
+  }
+  const loc = extractLocation(text, dp && dp.matched);
+  if (loc && (dp || !pending.location || text.split(" ").length <= 5)) pending.location = loc;
+
+  if (!pending.location && !pending.date) {
+    return add('I can look up past weather. Fill in the boxes above, or try: "Weather in Tokyo on 2022-03-15".', "bot");
+  }
+  if (!pending.location) return add("Which city or place?", "bot");
+  if (!pending.date) return add(`Which date for ${pending.location}? (e.g. "July 4, 2021" or "2021-07-04")`, "bot");
+
+  // "Boston, MA" -> city Boston, hint MA. A hint that names a country also fills the country box.
+  const parts = pending.location.split(",").map(s => s.trim());
+  const city = parts[0], hint = parts[1] || "";
+  const date = pending.date;
+  cityEl.value = city;
+  countryEl.value = "";
+  dateEl.value = date;
+
+  let ok = await run(city, "", hint, date);
+  if (!ok && hint) {
+    // the hint may have been a country rather than a state/region
+    ok = await run(city, hint, null, date);
+    if (ok) countryEl.value = hint;
+  }
+  pending = { location: null, date: null };
+}
+
+chatForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  add(text, "me");
+  sendBtn.disabled = true;
+  await handle(text);
+  sendBtn.disabled = false;
+  input.focus();
+});
+
+add('Hi! Enter a country, city and date above, or ask me in plain English, for example:\n• "Weather in Paris on July 4, 2023"\n• "What was it like in Chicago on 2021-12-25?"\n• "Boston, MA on 3/5/2020"', "bot");
+</script>
+</body>
+</html>
